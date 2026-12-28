@@ -1,4 +1,4 @@
--- Ocel-Hub | Mobile (Delta) Monochrome Edition
+-- Ocel-Hub v2.0 | Mobile (Delta) Noir Monochrome Edition
 -- Grounded in dump: Scripts_78470747221715 (2).rbxlx
 
 local env = (getgenv and getgenv()) or _G
@@ -14,6 +14,7 @@ local CollectionService = game:GetService("CollectionService")
 local Lighting = game:GetService("Lighting")
 local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
+local TweenService = game:GetService("TweenService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
@@ -22,22 +23,27 @@ local Camera = workspace.CurrentCamera
 -- STATE & CONFIG
 -- ============================================================================
 local Config = {
-    -- Combat
-    SilentAim = false,
+    -- Combat / Rage
+    SilentAim = true,
+    SilentNoSpread = false, -- Inverts deterministic spread seed on GunFire
+    HitboxMagnet = true,    -- Redirects shots hitting expanded hitboxes to real server bone
     CameraAimbot = false,
     MeleeAura = false,
     AutoSwingMelee = false,
     Triggerbot = false,
+
+    -- Hitbox Expander (visual + magnet server reg)
     HitboxExpander = false,
     HitboxSize = 6,
-    HitboxTransparency = 0.75,
+    HitboxTransparency = 0.78,
     HitboxPart = "Head", -- "Head" | "HumanoidRootPart"
 
+    -- Targeting & Ballistics
     TargetMode = "Players", -- "Players" | "Sentinels" | "Both"
-    AimPart = "Head", -- "Head" | "HumanoidRootPart" | "Closest"
-    AimFOV = 160,
+    AimPart = "Head",       -- "Head" | "HumanoidRootPart" | "Closest"
+    AimFOV = 180,
     ShowFOV = true,
-    AimSmooth = 5,
+    AimSmooth = 4,
     WallCheck = true,
     TeamCheck = true,
     IgnoreAdminInvis = true,
@@ -51,21 +57,43 @@ local Config = {
     InstantADS = false,
     ForceAuto = false,
     RapidFire = false,
-    FireRateMult = 1.35,
+    FireRateMult = 1.25,
     FastReload = false,
     NoBulletDropLocal = false,
 
-    -- Player ESP
-    EspEnabled = false,
+    -- Visuals / Player ESP
+    EspEnabled = true,
     EspBoxes = true,
+    EspBoxStyle = "Corner", -- "Corner" | "Full"
+    EspSkeleton = false,
+    EspHeadDot = false,
     EspHealth = true,
     EspNames = true,
     EspWeapon = true,
     EspDistance = true,
     EspTracers = false,
     EspChams = false,
+    OffscreenArrows = false,
     EspTeamCheck = true,
     EspMaxDist = 1200,
+
+    -- Tracers / Hit FX / HUD
+    BulletTracers = true,
+    EnemyTracers = true,
+    ImpactMarkers = true,
+    TracerLifetime = 0.9,
+    TracerWidth = 0.12,
+    HitLogs = true,
+    CustomCrosshair = false,
+    TargetHUD = true,
+
+    -- Camera / 3rd Person
+    ThirdPerson = false,
+    ThirdPersonDist = 10,
+    ThirdPersonOffsetX = 2.0,
+    ThirdPersonOffsetY = 0.7,
+    CustomFOVEnabled = false,
+    CustomFOV = 90,
 
     -- World ESP
     WorldLootBoxes = false,
@@ -76,21 +104,21 @@ local Config = {
     WorldHelicopters = false,
     WorldMaxDist = 650,
 
-    -- Movement
+    -- Movement (anti-rubberband tuned)
     SpeedEnabled = false,
-    SpeedValue = 32,
-    SpeedMode = "CFrame", -- "CFrame" | "WalkSpeed"
+    SpeedValue = 24.5, -- Safe near Stim speed (25); higher may rubberband
+    SpeedMode = "WalkSpeed", -- "WalkSpeed" | "Velocity" | "CFrame"
+    Bhop = false,
     InfJump = false,
+    LowGravity = false,
     FlyEnabled = false,
-    FlySpeed = 65,
+    FlySpeed = 28,
     Noclip = false,
     AntiAimSpin = false,
     AntiAimSpeed = 35,
     FallClamp = false,
 
     -- Misc
-    CustomFOVEnabled = false,
-    CustomFOV = 90,
     Fullbright = false,
     AntiAFK = true,
     QuickBarEnabled = true,
@@ -105,14 +133,22 @@ local State = {
     ChamsMap = {},
     WorldTracked = {},
     WorldPool = {},
-    OriginalWeapons = {}, -- [ModuleScript] = saved fields
-    OriginalHitboxes = {}, -- [BasePart] = {Size, Transparency, CanCollide, Massless}
-    OriginalCollision = {}, -- [BasePart] = bool
+    ArrowPool = {},
+    OriginalWeapons = {},
+    OriginalHitboxes = {},
+    OriginalCollision = {},
     OriginalLighting = nil,
     LastTriggerShot = 0,
     LastMeleeSwing = 0,
+    LastCrosshairHit = 0,
     SpinAngle = 0,
-    CurrentSilentTarget = nil,
+    CurrentTarget = nil,
+    HookedShots = 0,
+    HookModeLabel = "NONE",
+    InHook = false,
+    LastSpreadShot = 0,
+    LastSpreadSeq = -1,
+    CurrentSpreadAccum = 0,
 }
 
 local function addConn(sig, fn)
@@ -122,7 +158,7 @@ local function addConn(sig, fn)
 end
 
 -- ============================================================================
--- SAFE EXECUTOR HELPERS
+-- EXECUTOR CAPABILITIES & GUI PARENT
 -- ============================================================================
 local function getGuiParent()
     if type(gethui) == "function" then
@@ -141,11 +177,11 @@ local function getGuiParent()
 end
 
 local hasHookMetamethod = (type(hookmetamethod) == "function")
+local hasHookFunction = (type(hookfunction) == "function")
 local hasGetNamecallMethod = (type(getnamecallmethod) == "function")
-local hasCheckCaller = (type(checkcaller) == "function")
 
 -- ============================================================================
--- GAME-SPECIFIC HELPERS (FROM DUMP)
+-- GAME HELPERS (MEASURED FROM DUMP)
 -- ============================================================================
 local TEAM_ATTRS = { "TeamId", "ClanId", "TeamID", "ClanID" }
 
@@ -174,9 +210,21 @@ local function isAdminInvisible(plr)
 end
 
 local function isIgnoredForBullets(inst)
+    if not inst then
+        return true
+    end
+    if inst:IsA("BasePart") and inst.Transparency >= 0.92 and not inst.CanCollide then
+        return true
+    end
+    if inst.Name == "ClientBullet_Local" then
+        return true
+    end
     local cur = inst
     while cur and cur ~= workspace do
-        if CollectionService:HasTag(cur, "IgnoreBullets") or cur:GetAttribute("IgnoreBullets") == true then
+        if CollectionService:HasTag(cur, "IgnoreBullets")
+            or cur:GetAttribute("IgnoreBullets") == true
+            or cur.Name == "SafeZones"
+            or cur.Name == "DeepHavenSafeZone" then
             return true
         end
         cur = cur.Parent
@@ -222,6 +270,7 @@ local function snapshotOriginalWeapon(mod, tbl)
         HipSpreadIncreasePerShot = tbl.HipSpreadIncreasePerShot,
         ADSSpreadIncreasePerShot = tbl.ADSSpreadIncreasePerShot,
         SpreadIncreasePerShot = tbl.SpreadIncreasePerShot,
+        SpreadRecoveryPerSec = tbl.SpreadRecoveryPerSec,
         SpreadMaxDegrees = tbl.SpreadMaxDegrees,
         ADSTime = tbl.ADSTime,
         FireMode = tbl.FireMode,
@@ -345,7 +394,122 @@ local function restoreAllWeapons()
 end
 
 -- ============================================================================
--- TARGETING & BALLISTIC SOLVER (EXACT CLIENTGUN DROP MATH)
+-- 3D BULLET TRACERS & IMPACT MARKERS
+-- ============================================================================
+local function spawn3DTracer(startPos, endPos, isEnemy)
+    if typeof(startPos) ~= "Vector3" or typeof(endPos) ~= "Vector3" then
+        return
+    end
+    local dist = (endPos - startPos).Magnitude
+    if dist < 0.2 then
+        return
+    end
+
+    local holder = Instance.new("Folder")
+    holder.Name = "OcelTracer"
+    holder.Parent = workspace.Terrain
+
+    local a0 = Instance.new("Attachment")
+    a0.WorldPosition = startPos
+    a0.Parent = workspace.Terrain
+
+    local a1 = Instance.new("Attachment")
+    a1.WorldPosition = endPos
+    a1.Parent = workspace.Terrain
+
+    local beam = Instance.new("Beam")
+    beam.Attachment0 = a0
+    beam.Attachment1 = a1
+    beam.FaceCamera = true
+    beam.LightEmission = 1
+    beam.LightInfluence = 0
+    beam.Width0 = isEnemy and (Config.TracerWidth * 0.75) or Config.TracerWidth
+    beam.Width1 = isEnemy and (Config.TracerWidth * 0.45) or (Config.TracerWidth * 0.65)
+    beam.Color = isEnemy
+        and ColorSequence.new(Color3.fromRGB(165, 165, 175), Color3.fromRGB(100, 100, 110))
+        or ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(210, 210, 220))
+    beam.Transparency = NumberSequence.new(isEnemy and 0.35 or 0.05)
+    beam.Parent = holder
+
+    local impactPart = nil
+    if not isEnemy and Config.ImpactMarkers then
+        impactPart = Instance.new("Part")
+        impactPart.Name = "OcelImpact"
+        impactPart.Anchored = true
+        impactPart.CanCollide = false
+        impactPart.CanQuery = false
+        impactPart.CanTouch = false
+        impactPart.Material = Enum.Material.Neon
+        impactPart.Color = Color3.fromRGB(255, 255, 255)
+        impactPart.Size = Vector3.new(0.32, 0.32, 0.32)
+        impactPart.CFrame = CFrame.new(endPos) * CFrame.Angles(0.6, 0.8, 0.4)
+        impactPart.Transparency = 0.15
+        impactPart.Parent = workspace.Terrain
+    end
+
+    local life = math.max(Config.TracerLifetime, 0.15)
+    local startT = os.clock()
+    local conn
+    conn = RunService.RenderStepped:Connect(function()
+        if State.Unloaded then
+            conn:Disconnect()
+            pcall(function() a0:Destroy() end)
+            pcall(function() a1:Destroy() end)
+            pcall(function() holder:Destroy() end)
+            if impactPart then pcall(function() impactPart:Destroy() end) end
+            return
+        end
+        local alpha = (os.clock() - startT) / life
+        if alpha >= 1 then
+            conn:Disconnect()
+            pcall(function() a0:Destroy() end)
+            pcall(function() a1:Destroy() end)
+            pcall(function() holder:Destroy() end)
+            if impactPart then pcall(function() impactPart:Destroy() end) end
+            return
+        end
+        local baseTrans = isEnemy and 0.35 or 0.05
+        local t = baseTrans + (1 - baseTrans) * (alpha * alpha)
+        beam.Transparency = NumberSequence.new(math.clamp(t, 0, 1))
+        if impactPart then
+            impactPart.Transparency = math.clamp(0.15 + 0.85 * alpha, 0, 1)
+        end
+    end)
+end
+
+local function raycastBulletVisualEnd(origin, dirUnit, maxDist)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local excl = {}
+    if LocalPlayer.Character then table.insert(excl, LocalPlayer.Character) end
+    if Camera then table.insert(excl, Camera) end
+    params.FilterDescendantsInstances = excl
+    params.IgnoreWater = true
+
+    local res = workspace:Raycast(origin, dirUnit * (maxDist or 600), params)
+    if res then
+        return res.Position
+    end
+    return origin + dirUnit * math.min(maxDist or 600, 350)
+end
+
+-- Enemy tracers from ReplicatedStorage.GunTracerReplicate
+do
+    local tracerRep = ReplicatedStorage:FindFirstChild("GunTracerReplicate")
+    if tracerRep and tracerRep:IsA("RemoteEvent") then
+        addConn(tracerRep.OnClientEvent, function(shooter, startPos, endPos)
+            if State.Unloaded or not Config.EnemyTracers then
+                return
+            end
+            if shooter ~= LocalPlayer and typeof(startPos) == "Vector3" and typeof(endPos) == "Vector3" then
+                spawn3DTracer(startPos, endPos, true)
+            end
+        end)
+    end
+end
+
+-- ============================================================================
+-- TARGETING, MAGNET & BALLISTIC SOLVER
 -- ============================================================================
 local function hasLineOfSight(origin, targetPos, targetModel)
     if not Config.WallCheck then
@@ -364,7 +528,7 @@ local function hasLineOfSight(origin, targetPos, targetModel)
     params.IgnoreWater = true
 
     local dir = targetPos - origin
-    for _ = 1, 5 do
+    for _ = 1, 8 do
         local res = workspace:Raycast(origin, dir, params)
         if not res then
             return true
@@ -425,10 +589,8 @@ local function getSentinelTargetPart(model)
         if hum.Health <= 0 then
             return nil, nil
         end
-        local part = getCharacterPart(model, Config.AimPart)
-        return part, nil
+        return getCharacterPart(model, Config.AimPart), nil
     end
-    -- Drone Sentinel (BodyHitBox + XXPropHitBox from ClientSettingsConfig)
     local bodyBox = model:FindFirstChild("BodyHitBox", true)
     for _, prefix in ipairs({ "FL", "FR", "BL", "BR" }) do
         local hp = tonumber(model:GetAttribute(prefix .. "PropHealth")) or 0
@@ -459,7 +621,7 @@ local function getBestAimTarget(fovOverride)
     local best = nil
     local bestScore = maxFov
 
-    local function consider(model, part, velPart, dronePose)
+    local function consider(playerObj, model, part, velPart, dronePose)
         if not part or not part:IsA("BasePart") then
             return
         end
@@ -475,13 +637,9 @@ local function getBestAimTarget(fovOverride)
             return
         end
         bestScore = screenDist
-        local vel = Vector3.zero
-        if velPart and velPart:IsA("BasePart") then
-            vel = velPart.AssemblyLinearVelocity
-        else
-            vel = part.AssemblyLinearVelocity
-        end
+        local vel = (velPart and velPart:IsA("BasePart")) and velPart.AssemblyLinearVelocity or part.AssemblyLinearVelocity
         best = {
+            Player = playerObj,
             Model = model,
             Part = part,
             Velocity = vel,
@@ -504,7 +662,7 @@ local function getBestAimTarget(fovOverride)
             if char and hum and hum.Health > 0 then
                 local part = getCharacterPart(char, Config.AimPart)
                 local hrp = char:FindFirstChild("HumanoidRootPart")
-                consider(char, part, hrp or part, nil)
+                consider(plr, char, part, hrp or part, nil)
             end
         end
     end
@@ -515,13 +673,51 @@ local function getBestAimTarget(fovOverride)
                 local part, dronePose = getSentinelTargetPart(model)
                 if part then
                     local velPart = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("BodyHitBox", true) or part
-                    consider(model, part, velPart, dronePose)
+                    consider(nil, model, part, velPart, dronePose)
                 end
             end
         end
     end
 
     return best
+end
+
+-- Check if a ray hits an expanded hitbox (so Hitbox Expander always registers on server!)
+local function findMagnetExpandedHitTarget(origin, dirUnit)
+    if not (Config.HitboxExpander and Config.HitboxMagnet) then
+        return nil
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    local list = {}
+    for part in pairs(State.OriginalHitboxes) do
+        if part and part.Parent then
+            table.insert(list, part)
+        end
+    end
+    if #list == 0 then
+        return nil
+    end
+    params.FilterDescendantsInstances = list
+    local res = workspace:Raycast(origin, dirUnit * 900, params)
+    if res and res.Instance then
+        local char = res.Instance:FindFirstAncestorOfClass("Model")
+        local plr = char and Players:GetPlayerFromCharacter(char)
+        if char and plr and not isFriendlyPlayer(plr) then
+            local part = getCharacterPart(char, Config.AimPart)
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if part then
+                return {
+                    Player = plr,
+                    Model = char,
+                    Part = part,
+                    Velocity = (hrp and hrp.AssemblyLinearVelocity) or part.AssemblyLinearVelocity,
+                    DronePose = nil,
+                }
+            end
+        end
+    end
+    return nil
 end
 
 local function computeBallisticAimPoint(origin, target, tool)
@@ -580,9 +776,68 @@ local function computeBallisticAimPoint(origin, target, tool)
     return predicted
 end
 
--- ============================================================================
--- MELEE AURA TARGET FINDER (HAMMER)
--- ============================================================================
+-- Exact spread inversion using ClientGun's deterministic Random(seed) formula
+local function computeSpreadOffsetForDir(dirUnit, spreadSeed, shotSeq, spreadDeg)
+    if type(spreadDeg) ~= "number" or spreadDeg <= 0 then
+        return Vector3.zero
+    end
+    local tanAngle = math.tan(math.rad(spreadDeg))
+    local s1 = math.floor(tonumber(spreadSeed) or 1)
+    local s2 = math.floor(tonumber(shotSeq) or 0)
+    local seedVal = (s1 + s2 * 48271 + 12820163) % 2147483647
+    local rng = Random.new(seedVal <= 0 and 1 or seedVal)
+    local r1 = rng:NextNumber()
+    local r2 = rng:NextNumber()
+    local radius = math.sqrt(r1) * tanAngle
+    local angle = r2 * 6.283185307179586
+
+    local u = dirUnit.Unit
+    local upDot = u:Dot(Vector3.new(0, 1, 0))
+    local right = u:Cross(math.abs(upDot) > 0.95 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)).Unit
+    local up = right:Cross(u).Unit
+    return right * (math.cos(angle) * radius) + up * (math.sin(angle) * radius)
+end
+
+local function invertServerSpread(desiredDirUnit, tool, shotSeq, serverTime, isADS)
+    if not Config.SilentNoSpread or not tool then
+        return desiredDirUnit
+    end
+    local spreadSeed = tool:GetAttribute("GunSpreadSeed")
+    if type(spreadSeed) ~= "number" then
+        return desiredDirUnit
+    end
+    local mod = getToolSettingsModule(tool)
+    local orig = mod and State.OriginalWeapons[mod]
+    if not orig then
+        return desiredDirUnit
+    end
+
+    if State.LastSpreadSeq ~= shotSeq then
+        local baseDeg = isADS and (orig.ADSSpreadDegrees or orig.HipSpreadDegrees or 0) or (orig.HipSpreadDegrees or 0)
+        local rec = orig.SpreadRecoveryPerSec or 0
+        local dt = (State.LastSpreadShot > 0) and math.max(0, serverTime - State.LastSpreadShot) or 999
+        local cur = baseDeg
+        if rec > 0 then
+            cur = math.max(baseDeg, State.CurrentSpreadAccum - rec * dt)
+        end
+        local inc = isADS and (orig.ADSSpreadIncreasePerShot or orig.SpreadIncreasePerShot or 0)
+            or (orig.HipSpreadIncreasePerShot or orig.SpreadIncreasePerShot or 0)
+        local maxDeg = orig.SpreadMaxDegrees or cur
+        State.CurrentSpreadAccum = math.min(maxDeg, cur + inc)
+        State.LastSpreadShot = serverTime
+        State.LastSpreadSeq = shotSeq
+        State.LastSpreadDeg = cur
+    end
+
+    local spreadDeg = State.LastSpreadDeg or 0
+    local u = desiredDirUnit.Unit
+    for _ = 1, 2 do
+        local off = computeSpreadOffsetForDir(u, spreadSeed, shotSeq, spreadDeg)
+        u = (desiredDirUnit.Unit - off).Unit
+    end
+    return u
+end
+
 local function getBestMeleeTarget(origin)
     local bestDist = Config.MeleeRange
     local bestPos = nil
@@ -621,55 +876,124 @@ local function getBestMeleeTarget(origin)
 end
 
 -- ============================================================================
--- SILENT AIM HOOK (GunFire & HammerMeleeRemote)
+-- TRIPLE-LAYER SILENT AIM HOOKS (CSC MODULE + __namecall + FireServer)
 -- ============================================================================
+local cscOk, CSC = pcall(function()
+    return require(ReplicatedStorage:WaitForChild("ClientSettingsConfig", 10))
+end)
+local origGetDroneAimDirection = (cscOk and type(CSC) == "table") and CSC.GetDroneAimDirection or nil
+
+if cscOk and type(CSC) == "table" and type(origGetDroneAimDirection) == "function" then
+    State.HookModeLabel = "CSC"
+    CSC.GetDroneAimDirection = function(plr, origin, dir, isADS)
+        if not State.Unloaded and (Config.SilentAim or (Config.HitboxExpander and Config.HitboxMagnet)) then
+            local target = nil
+            if Config.SilentAim then
+                target = getBestAimTarget(Config.AimFOV)
+            end
+            if not target and Config.HitboxExpander and Config.HitboxMagnet and typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
+                target = findMagnetExpandedHitTarget(origin, dir)
+            end
+            if target and target.Part then
+                local tool = getEquippedTool()
+                local aimPoint = computeBallisticAimPoint(origin, target, tool)
+                local delta = aimPoint - origin
+                if delta.Magnitude > 0.01 then
+                    local newDir = delta.Unit
+                    local nextSeq = (tool and (tonumber(tool:GetAttribute("ClientShotSequence")) or 0) + 1) or 1
+                    newDir = invertServerSpread(newDir, tool, nextSeq, workspace:GetServerTimeNow(), isADS == true)
+                    if State.HookModeLabel == "CSC" then
+                        State.HookedShots = State.HookedShots + 1
+                        if Config.BulletTracers then
+                            local endPos = raycastBulletVisualEnd(origin, newDir, 700)
+                            task.defer(function()
+                                spawn3DTracer(origin, endPos, false)
+                            end)
+                        end
+                    end
+                    return newDir, target.Part
+                end
+            end
+        end
+        return origGetDroneAimDirection(plr, origin, dir, isADS)
+    end
+end
+
+local function handleRemoteIntercept(self, args, argc)
+    if State.Unloaded or State.InHook then
+        return false
+    end
+    if typeof(self) ~= "Instance" or not self:IsA("RemoteEvent") then
+        return false
+    end
+
+    if self.Name == "GunFire" then
+        local muzzlePos = args[1]
+        local origin = args[2]
+        local dir = args[3]
+        if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
+            local redirected = false
+            local finalDir = dir
+
+            if Config.SilentAim or (Config.HitboxExpander and Config.HitboxMagnet) then
+                local target = Config.SilentAim and getBestAimTarget(Config.AimFOV) or nil
+                if not target and Config.HitboxExpander and Config.HitboxMagnet then
+                    target = findMagnetExpandedHitTarget(origin, dir)
+                end
+                if target and target.Part then
+                    local tool = getEquippedTool()
+                    local aimPoint = computeBallisticAimPoint(origin, target, tool)
+                    local delta = aimPoint - origin
+                    if delta.Magnitude > 0.01 then
+                        finalDir = invertServerSpread(delta.Unit, tool, args[8] or 1, args[5] or workspace:GetServerTimeNow(), args[6] == true)
+                        args[3] = finalDir
+                        args[9] = target.DronePose or nil
+                        redirected = true
+                        State.HookedShots = State.HookedShots + 1
+                    end
+                end
+            end
+
+            if Config.BulletTracers then
+                State.InHook = true
+                local startPos = typeof(muzzlePos) == "Vector3" and muzzlePos or origin
+                local endPos = raycastBulletVisualEnd(origin, finalDir.Unit, 700)
+                task.defer(function()
+                    spawn3DTracer(startPos, endPos, false)
+                end)
+                State.InHook = false
+            end
+
+            return redirected
+        end
+    elseif self.Name == "HammerMeleeRemote" and Config.MeleeAura then
+        local origin = args[2]
+        if typeof(origin) == "Vector3" then
+            local bestPos = getBestMeleeTarget(origin)
+            if bestPos then
+                local delta = bestPos - origin
+                if delta.Magnitude > 0.01 then
+                    args[3] = delta.Unit
+                    State.HookedShots = State.HookedShots + 1
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 local oldNamecall = nil
 if hasHookMetamethod and hasGetNamecallMethod then
     local okHook, prev = pcall(function()
         return hookmetamethod(game, "__namecall", function(self, ...)
-            if State.Unloaded then
-                return oldNamecall(self, ...)
-            end
-            if hasCheckCaller and checkcaller() then
-                return oldNamecall(self, ...)
-            end
-            local method = getnamecallmethod()
-            if method == "FireServer" and typeof(self) == "Instance" and self.Parent == ReplicatedStorage then
-                if self.Name == "GunFire" and Config.SilentAim then
+            if not State.Unloaded and not State.InHook then
+                local method = getnamecallmethod()
+                if method == "FireServer" and typeof(self) == "Instance" and (self.Name == "GunFire" or self.Name == "HammerMeleeRemote") then
                     local argc = select("#", ...)
                     local args = { ... }
-                    local origin = args[2]
-                    if typeof(origin) == "Vector3" then
-                        local target = getBestAimTarget(Config.AimFOV)
-                        State.CurrentSilentTarget = target
-                        if target and target.Part then
-                            local tool = getEquippedTool()
-                            local aimPoint = computeBallisticAimPoint(origin, target, tool)
-                            local delta = aimPoint - origin
-                            if delta.Magnitude > 0.01 then
-                                args[3] = delta.Unit
-                                if target.DronePose then
-                                    args[9] = target.DronePose
-                                else
-                                    args[9] = nil
-                                end
-                                return oldNamecall(self, table.unpack(args, 1, math.max(argc, 9)))
-                            end
-                        end
-                    end
-                elseif self.Name == "HammerMeleeRemote" and Config.MeleeAura then
-                    local argc = select("#", ...)
-                    local args = { ... }
-                    local origin = args[2]
-                    if typeof(origin) == "Vector3" then
-                        local bestPos = getBestMeleeTarget(origin)
-                        if bestPos then
-                            local delta = bestPos - origin
-                            if delta.Magnitude > 0.01 then
-                                args[3] = delta.Unit
-                                return oldNamecall(self, table.unpack(args, 1, math.max(argc, 3)))
-                            end
-                        end
+                    if handleRemoteIntercept(self, args, argc) then
+                        return oldNamecall(self, table.unpack(args, 1, math.max(argc, 9)))
                     end
                 end
             end
@@ -678,6 +1002,28 @@ if hasHookMetamethod and hasGetNamecallMethod then
     end)
     if okHook then
         oldNamecall = prev
+        State.HookModeLabel = (State.HookModeLabel == "CSC") and "CSC+NC" or "NC"
+    end
+elseif hasHookFunction then
+    local okDummy, dummy = pcall(function() return Instance.new("RemoteEvent") end)
+    if okDummy and dummy then
+        local oldFire
+        local okF = pcall(function()
+            oldFire = hookfunction(dummy.FireServer, function(self, ...)
+                if not State.Unloaded and not State.InHook and typeof(self) == "Instance" and (self.Name == "GunFire" or self.Name == "HammerMeleeRemote") then
+                    local argc = select("#", ...)
+                    local args = { ... }
+                    if handleRemoteIntercept(self, args, argc) then
+                        return oldFire(self, table.unpack(args, 1, math.max(argc, 9)))
+                    end
+                end
+                return oldFire(self, ...)
+            end)
+        end)
+        pcall(function() dummy:Destroy() end)
+        if okF then
+            State.HookModeLabel = (State.HookModeLabel == "CSC") and "CSC+HF" or "HF"
+        end
     end
 end
 
@@ -749,7 +1095,7 @@ local function updateHitboxes()
 end
 
 -- ============================================================================
--- MONOCHROME OVERLAY GUI (FOV CIRCLE + ESP LAYER)
+-- MONOCHROME OVERLAY (FOV, CROSSHAIR, TARGET HUD, HIT LOGS, ESP)
 -- ============================================================================
 local GuiParent = getGuiParent()
 local OverlayGui = Instance.new("ScreenGui")
@@ -777,6 +1123,183 @@ FovStroke.Thickness = 1.2
 FovStroke.Transparency = 0.25
 FovStroke.Parent = FovFrame
 
+-- Custom Monochrome Crosshair
+local CrosshairHolder = Instance.new("Frame")
+CrosshairHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+CrosshairHolder.Position = UDim2.fromScale(0.5, 0.5)
+CrosshairHolder.Size = UDim2.fromOffset(32, 32)
+CrosshairHolder.BackgroundTransparency = 1
+CrosshairHolder.Visible = false
+CrosshairHolder.Parent = OverlayGui
+
+local function makeCrosshairArm(x, y, w, h)
+    local arm = Instance.new("Frame")
+    arm.AnchorPoint = Vector2.new(0.5, 0.5)
+    arm.Position = UDim2.new(0.5, x, 0.5, y)
+    arm.Size = UDim2.fromOffset(w, h)
+    arm.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    arm.BorderSizePixel = 0
+    arm.Parent = CrosshairHolder
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.fromRGB(0, 0, 0)
+    st.Thickness = 1
+    st.Parent = arm
+    return arm
+end
+local chTop = makeCrosshairArm(0, -7, 2, 7)
+local chBot = makeCrosshairArm(0, 7, 2, 7)
+local chLeft = makeCrosshairArm(-7, 0, 7, 2)
+local chRight = makeCrosshairArm(7, 0, 7, 2)
+local chDot = makeCrosshairArm(0, 0, 2, 2)
+
+-- Hit Logs Stack
+local HitLogHolder = Instance.new("Frame")
+HitLogHolder.AnchorPoint = Vector2.new(0.5, 0)
+HitLogHolder.Position = UDim2.new(0.5, 0, 0, 52)
+HitLogHolder.Size = UDim2.fromOffset(290, 140)
+HitLogHolder.BackgroundTransparency = 1
+HitLogHolder.Parent = OverlayGui
+
+local hlLayout = Instance.new("UIListLayout")
+hlLayout.Padding = UDim.new(0, 3)
+hlLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+hlLayout.Parent = HitLogHolder
+
+local function pushHitLog(text, accentWhite)
+    if not Config.HitLogs or State.Unloaded then
+        return
+    end
+    local toast = Instance.new("TextLabel")
+    toast.Size = UDim2.new(1, 0, 0, 20)
+    toast.BackgroundColor3 = Color3.fromRGB(12, 12, 15)
+    toast.BackgroundTransparency = 0.2
+    toast.Font = Enum.Font.Code
+    toast.TextSize = 11
+    toast.TextColor3 = accentWhite and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 216)
+    toast.Text = text
+    toast.Parent = HitLogHolder
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 4)
+    c.Parent = toast
+    local s = Instance.new("UIStroke")
+    s.Color = accentWhite and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(70, 70, 80)
+    s.Thickness = 1
+    s.Parent = toast
+
+    task.delay(2.4, function()
+        if toast and toast.Parent then
+            local tw = TweenService:Create(toast, TweenInfo.new(0.35), { TextTransparency = 1, BackgroundTransparency = 1 })
+            tw:Play()
+            tw.Completed:Wait()
+            if toast then toast:Destroy() end
+        end
+    end)
+end
+
+-- Hook HitMarkerEvent for Hit Logs + Crosshair pulse
+do
+    local hmRemote = ReplicatedStorage:FindFirstChild("HitMarkerEvent")
+    if hmRemote and hmRemote:IsA("RemoteEvent") then
+        addConn(hmRemote.OnClientEvent, function(p1, p2, p3, p4, _, _, _, p8)
+            if State.Unloaded then return end
+            State.LastCrosshairHit = os.clock()
+            if not Config.HitLogs then return end
+
+            local pos = nil
+            local isHead = false
+            local isKill = (p3 == true)
+            local hitPart = p4
+            if type(p1) == "table" and #p1 > 0 then
+                local first = p1[1]
+                pos = first[1]
+                isHead = first[2] == true
+                hitPart = first[3]
+            elseif typeof(p1) == "Vector3" then
+                pos = p1
+                isHead = (p2 == true)
+            end
+
+            local targetName = "Target"
+            if typeof(hitPart) == "Instance" then
+                local mdl = hitPart:FindFirstAncestorOfClass("Model")
+                if mdl then
+                    local plr = Players:GetPlayerFromCharacter(mdl)
+                    targetName = plr and plr.Name or mdl.Name
+                end
+            end
+
+            local distStr = ""
+            if typeof(pos) == "Vector3" and Camera then
+                distStr = string.format(" | %dm", math.floor((pos - Camera.CFrame.Position).Magnitude))
+            end
+
+            if isKill then
+                pushHitLog(string.format("[x] KILL -> %s%s", targetName, distStr), true)
+            elseif p8 == "Break" then
+                pushHitLog(string.format("[!] SHIELD BREAK -> %s%s", targetName, distStr), true)
+            elseif isHead then
+                pushHitLog(string.format("[+] HEADSHOT -> %s%s", targetName, distStr), true)
+            else
+                pushHitLog(string.format("[+] HIT -> %s%s", targetName, distStr), false)
+            end
+        end)
+    end
+end
+
+-- Target HUD Card
+local TargetHud = Instance.new("Frame")
+TargetHud.Name = "TargetHUD"
+TargetHud.AnchorPoint = Vector2.new(0.5, 0)
+TargetHud.Position = UDim2.new(0.5, 0, 0.72, 0)
+TargetHud.Size = UDim2.fromOffset(210, 46)
+TargetHud.BackgroundColor3 = Color3.fromRGB(10, 10, 13)
+TargetHud.BackgroundTransparency = 0.14
+TargetHud.Visible = false
+TargetHud.Parent = OverlayGui
+do
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = TargetHud
+    local s = Instance.new("UIStroke")
+    s.Color = Color3.fromRGB(255, 255, 255)
+    s.Thickness = 1
+    s.Transparency = 0.25
+    s.Parent = TargetHud
+end
+
+local thName = Instance.new("TextLabel")
+thName.BackgroundTransparency = 1
+thName.Position = UDim2.fromOffset(8, 3)
+thName.Size = UDim2.new(1, -16, 0, 16)
+thName.Font = Enum.Font.GothamBold
+thName.TextSize = 11
+thName.TextColor3 = Color3.fromRGB(255, 255, 255)
+thName.TextXAlignment = Enum.TextXAlignment.Left
+thName.Parent = TargetHud
+
+local thMeta = Instance.new("TextLabel")
+thMeta.BackgroundTransparency = 1
+thMeta.Position = UDim2.fromOffset(8, 19)
+thMeta.Size = UDim2.new(1, -16, 0, 14)
+thMeta.Font = Enum.Font.Code
+thMeta.TextSize = 10
+thMeta.TextColor3 = Color3.fromRGB(185, 185, 195)
+thMeta.TextXAlignment = Enum.TextXAlignment.Left
+thMeta.Parent = TargetHud
+
+local thBarBg = Instance.new("Frame")
+thBarBg.Position = UDim2.new(0, 8, 1, -8)
+thBarBg.Size = UDim2.new(1, -16, 0, 4)
+thBarBg.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+thBarBg.BorderSizePixel = 0
+thBarBg.Parent = TargetHud
+
+local thBarFill = Instance.new("Frame")
+thBarFill.Size = UDim2.fromScale(1, 1)
+thBarFill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+thBarFill.BorderSizePixel = 0
+thBarFill.Parent = thBarBg
+
 local EspFolder = Instance.new("Folder")
 EspFolder.Name = "PlayerESP"
 EspFolder.Parent = OverlayGui
@@ -785,7 +1308,6 @@ local WorldFolder = Instance.new("Folder")
 WorldFolder.Name = "WorldESP"
 WorldFolder.Parent = OverlayGui
 
--- Pre-allocate 60 world ESP labels (zero allocations in RenderStepped)
 for i = 1, 60 do
     local lbl = Instance.new("TextLabel")
     lbl.Name = "W_" .. i
@@ -802,24 +1324,120 @@ for i = 1, 60 do
     State.WorldPool[i] = lbl
 end
 
+for i = 1, 20 do
+    local arrow = Instance.new("TextLabel")
+    arrow.Name = "Arr_" .. i
+    arrow.BackgroundTransparency = 1
+    arrow.Size = UDim2.fromOffset(18, 18)
+    arrow.AnchorPoint = Vector2.new(0.5, 0.5)
+    arrow.Font = Enum.Font.GothamBold
+    arrow.TextSize = 14
+    arrow.TextColor3 = Color3.fromRGB(255, 255, 255)
+    arrow.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    arrow.TextStrokeTransparency = 0.2
+    arrow.Text = "▲"
+    arrow.Visible = false
+    arrow.Parent = OverlayGui
+    State.ArrowPool[i] = arrow
+end
+
+local function makeLineFrame(parent, thickness)
+    local f = Instance.new("Frame")
+    f.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    f.BorderSizePixel = 0
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Visible = false
+    f.Parent = parent
+    local st = Instance.new("UIStroke")
+    st.Color = Color3.fromRGB(0, 0, 0)
+    st.Thickness = 0.7
+    st.Transparency = 0.45
+    st.Parent = f
+    f:SetAttribute("T", thickness or 1.2)
+    return f
+end
+
+local function setLine2D(f, p1, p2)
+    local d = p2 - p1
+    local len = d.Magnitude
+    if len < 1 then
+        f.Visible = false
+        return
+    end
+    f.Position = UDim2.fromOffset((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5)
+    f.Size = UDim2.fromOffset(len, f:GetAttribute("T") or 1.2)
+    f.Rotation = math.deg(math.atan2(d.Y, d.X))
+    f.Visible = true
+end
+
+local R6_BONES = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+local R15_BONES = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightFoot" },
+}
+
 local function createPlayerEspEntry(plr)
     local holder = Instance.new("Folder")
     holder.Name = "P_" .. plr.UserId
     holder.Parent = EspFolder
 
-    local box = Instance.new("Frame")
-    box.BackgroundTransparency = 1
-    box.BorderSizePixel = 0
-    box.Visible = false
-    box.Parent = holder
+    local fullBox = Instance.new("Frame")
+    fullBox.BackgroundTransparency = 1
+    fullBox.BorderSizePixel = 0
+    fullBox.Visible = false
+    fullBox.Parent = holder
+    local fullStroke = Instance.new("UIStroke")
+    fullStroke.Color = Color3.fromRGB(255, 255, 255)
+    fullStroke.Thickness = 1.2
+    fullStroke.Parent = fullBox
 
-    local boxStroke = Instance.new("UIStroke")
-    boxStroke.Color = Color3.fromRGB(255, 255, 255)
-    boxStroke.Thickness = 1.2
-    boxStroke.Parent = box
+    local corners = {}
+    for i = 1, 8 do
+        local c = Instance.new("Frame")
+        c.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        c.BorderSizePixel = 0
+        c.Visible = false
+        c.Parent = holder
+        local cs = Instance.new("UIStroke")
+        cs.Color = Color3.fromRGB(0, 0, 0)
+        cs.Thickness = 0.7
+        cs.Transparency = 0.4
+        cs.Parent = c
+        corners[i] = c
+    end
+
+    local skel = {}
+    for i = 1, 10 do
+        skel[i] = makeLineFrame(holder, 1.1)
+    end
+
+    local headDot = Instance.new("Frame")
+    headDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    headDot.Size = UDim2.fromOffset(5, 5)
+    headDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    headDot.BorderSizePixel = 0
+    headDot.Visible = false
+    headDot.Parent = holder
+    local hdc = Instance.new("UICorner")
+    hdc.CornerRadius = UDim.new(1, 0)
+    hdc.Parent = headDot
 
     local hpBg = Instance.new("Frame")
-    hpBg.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+    hpBg.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
     hpBg.BorderSizePixel = 0
     hpBg.Visible = false
     hpBg.Parent = holder
@@ -835,7 +1453,7 @@ local function createPlayerEspEntry(plr)
     local nameLbl = Instance.new("TextLabel")
     nameLbl.BackgroundTransparency = 1
     nameLbl.AnchorPoint = Vector2.new(0.5, 1)
-    nameLbl.Size = UDim2.fromOffset(200, 16)
+    nameLbl.Size = UDim2.fromOffset(220, 16)
     nameLbl.Font = Enum.Font.Code
     nameLbl.TextSize = 11
     nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -847,7 +1465,7 @@ local function createPlayerEspEntry(plr)
     local infoLbl = Instance.new("TextLabel")
     infoLbl.BackgroundTransparency = 1
     infoLbl.AnchorPoint = Vector2.new(0.5, 0)
-    infoLbl.Size = UDim2.fromOffset(200, 16)
+    infoLbl.Size = UDim2.fromOffset(220, 16)
     infoLbl.Font = Enum.Font.Code
     infoLbl.TextSize = 10
     infoLbl.TextColor3 = Color3.fromRGB(205, 205, 212)
@@ -856,17 +1474,15 @@ local function createPlayerEspEntry(plr)
     infoLbl.Visible = false
     infoLbl.Parent = holder
 
-    local tracer = Instance.new("Frame")
-    tracer.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-    tracer.BackgroundTransparency = 0.3
-    tracer.BorderSizePixel = 0
-    tracer.AnchorPoint = Vector2.new(0.5, 0.5)
-    tracer.Visible = false
-    tracer.Parent = holder
+    local tracer = makeLineFrame(holder, 1.0)
+    tracer.BackgroundTransparency = 0.35
 
     local entry = {
         Holder = holder,
-        Box = box,
+        FullBox = fullBox,
+        Corners = corners,
+        Skel = skel,
+        HeadDot = headDot,
         HpBg = hpBg,
         HpFill = hpFill,
         NameLbl = nameLbl,
@@ -878,7 +1494,10 @@ local function createPlayerEspEntry(plr)
 end
 
 local function hidePlayerEspEntry(entry)
-    entry.Box.Visible = false
+    entry.FullBox.Visible = false
+    for i = 1, 8 do entry.Corners[i].Visible = false end
+    for i = 1, 10 do entry.Skel[i].Visible = false end
+    entry.HeadDot.Visible = false
     entry.HpBg.Visible = false
     entry.NameLbl.Visible = false
     entry.InfoLbl.Visible = false
@@ -915,16 +1534,14 @@ end)
 addConn(Players.PlayerRemoving, removePlayerEsp)
 
 -- ============================================================================
--- WORLD OBJECT TRACKER (EVENT-DRIVEN FROM DUMP TAGS & FOLDERS)
+-- WORLD TRACKER (COLLECTIONSERVICE + SPAWNEDHARVESTABLES)
 -- ============================================================================
 local function getWorldPos(inst)
     if inst:IsA("BasePart") then
         return inst.Position
     elseif inst:IsA("Model") then
         local pp = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
-        if pp then
-            return pp.Position
-        end
+        if pp then return pp.Position end
     end
     return nil
 end
@@ -989,8 +1606,25 @@ if harvestFolder then
 end
 
 -- ============================================================================
--- MOVEMENT (FLY / NOCLIP / INF JUMP / ANTI-AIM)
+-- CAMERA / THIRD PERSON & MOVEMENT
 -- ============================================================================
+local function applyThirdPersonState(enabled)
+    if enabled then
+        LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        LocalPlayer.CameraMinZoomDistance = Config.ThirdPersonDist
+        LocalPlayer.CameraMaxZoomDistance = math.max(Config.ThirdPersonDist, 22)
+    else
+        LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+        LocalPlayer.CameraMinZoomDistance = 0.5
+        LocalPlayer.CameraMaxZoomDistance = 0.5
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.CameraOffset = Vector3.zero
+        end
+    end
+end
+
 local function restoreNoclip()
     for part, origCollide in pairs(State.OriginalCollision) do
         if part and part.Parent then
@@ -1010,6 +1644,11 @@ local function cleanupFly()
     if hum then
         hum.PlatformStand = false
     end
+end
+
+local OrigGravity = workspace.Gravity
+local function applyLowGravity(enabled)
+    workspace.Gravity = enabled and 75 or OrigGravity
 end
 
 addConn(UserInputService.JumpRequest, function()
@@ -1046,7 +1685,7 @@ addConn(RunService.Stepped, function()
 end)
 
 -- ============================================================================
--- FULLBRIGHT & LIGHTING
+-- FULLBRIGHT & ANTI-AFK
 -- ============================================================================
 local function applyFullbright(enabled)
     if enabled then
@@ -1074,7 +1713,6 @@ local function applyFullbright(enabled)
     end
 end
 
--- Anti-AFK
 addConn(LocalPlayer.Idled, function()
     if not State.Unloaded and Config.AntiAFK then
         pcall(function()
@@ -1085,15 +1723,49 @@ addConn(LocalPlayer.Idled, function()
 end)
 
 -- ============================================================================
--- MAIN RENDER & HEARTBEAT LOOPS
+-- RENDER & HEARTBEAT LOOPS
 -- ============================================================================
-addConn(RunService.RenderStepped, function(dt)
+local StatusBadgeLbl = nil
+
+local RENDER_BIND_NAME = "OcelHub_Render_" .. tostring(math.floor(os.clock() * 1000))
+RunService:BindToRenderStep(RENDER_BIND_NAME, Enum.RenderPriority.Last.Value + 5, function()
     if State.Unloaded then
         return
     end
     Camera = workspace.CurrentCamera
     if not Camera then
         return
+    end
+
+    if StatusBadgeLbl then
+        StatusBadgeLbl.Text = string.format("%s | SHOTS:%d", State.HookModeLabel, State.HookedShots)
+    end
+
+    -- Third Person Enforcement & Over-the-Shoulder Offset + Body Visibility
+    if Config.ThirdPerson then
+        if LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end
+        LocalPlayer.CameraMinZoomDistance = Config.ThirdPersonDist
+        LocalPlayer.CameraMaxZoomDistance = math.max(Config.ThirdPersonDist, 22)
+
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.CameraOffset = Vector3.new(Config.ThirdPersonOffsetX, Config.ThirdPersonOffsetY, 0)
+        end
+        if char then
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("BasePart") and not d:FindFirstAncestorOfClass("Tool") then
+                    d.LocalTransparencyModifier = 0
+                end
+            end
+        end
+    end
+
+    -- Custom Camera FOV
+    if Config.CustomFOVEnabled then
+        Camera.FieldOfView = Config.CustomFOV
     end
 
     -- FOV Circle
@@ -1104,28 +1776,64 @@ addConn(RunService.RenderStepped, function(dt)
         FovFrame.Visible = false
     end
 
-    -- Custom Camera FOV
-    if Config.CustomFOVEnabled then
-        Camera.FieldOfView = Config.CustomFOV
+    -- Custom Crosshair + Hit Pulse
+    if Config.CustomCrosshair then
+        CrosshairHolder.Visible = true
+        local hitAge = os.clock() - State.LastCrosshairHit
+        local gap = (hitAge < 0.14) and 10 or 7
+        chTop.Position = UDim2.new(0.5, 0, 0.5, -gap)
+        chBot.Position = UDim2.new(0.5, 0, 0.5, gap)
+        chLeft.Position = UDim2.new(0.5, -gap, 0.5, 0)
+        chRight.Position = UDim2.new(0.5, gap, 0.5, 0)
+    else
+        CrosshairHolder.Visible = false
+    end
+
+    -- Target Tracking for HUD & Camera Aimbot
+    local activeTarget = nil
+    if Config.SilentAim or Config.CameraAimbot or Config.TargetHUD then
+        activeTarget = getBestAimTarget(Config.AimFOV)
+        State.CurrentTarget = activeTarget
+    else
+        State.CurrentTarget = nil
+    end
+
+    if Config.TargetHUD and activeTarget and activeTarget.Model then
+        local mdl = activeTarget.Model
+        local hum = mdl:FindFirstChildOfClass("Humanoid")
+        local nameTxt = activeTarget.Player and activeTarget.Player.Name or mdl.Name
+        local held = mdl:FindFirstChildOfClass("Tool")
+        thName.Text = "TARGET // " .. nameTxt
+        if hum then
+            local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            thBarFill.Size = UDim2.fromScale(pct, 1)
+            thMeta.Text = string.format("%d/%d HP | %dm%s",
+                math.floor(hum.Health), math.floor(hum.MaxHealth),
+                math.floor(activeTarget.WorldDist or 0),
+                held and (" | " .. held.Name) or "")
+        else
+            thBarFill.Size = UDim2.fromScale(1, 1)
+            thMeta.Text = string.format("SENTINEL | %dm", math.floor(activeTarget.WorldDist or 0))
+        end
+        TargetHud.Visible = true
+    else
+        TargetHud.Visible = false
     end
 
     -- Camera Aimbot
-    if Config.CameraAimbot then
-        local target = getBestAimTarget(Config.AimFOV)
-        if target and target.Part then
-            local aimPoint = computeBallisticAimPoint(Camera.CFrame.Position, target, getEquippedTool())
-            local desiredCF = CFrame.lookAt(Camera.CFrame.Position, aimPoint)
-            local alpha = math.clamp(1 / math.max(Config.AimSmooth, 1), 0.05, 1)
-            Camera.CFrame = Camera.CFrame:Lerp(desiredCF, alpha)
-        end
+    if Config.CameraAimbot and activeTarget and activeTarget.Part then
+        local aimPoint = computeBallisticAimPoint(Camera.CFrame.Position, activeTarget, getEquippedTool())
+        local desiredCF = CFrame.lookAt(Camera.CFrame.Position, aimPoint)
+        local alpha = math.clamp(1 / math.max(Config.AimSmooth, 1), 0.05, 1)
+        Camera.CFrame = Camera.CFrame:Lerp(desiredCF, alpha)
     end
 
-    -- Triggerbot (auto-activate equipped gun if target inside small center cone)
+    -- Triggerbot
     if Config.Triggerbot then
         local tool = getEquippedTool()
         if tool and tool:FindFirstChild("ClientGun") then
-            local target = getBestAimTarget(28)
-            if target and (os.clock() - State.LastTriggerShot) > 0.08 then
+            local trigTarget = getBestAimTarget(28)
+            if trigTarget and (os.clock() - State.LastTriggerShot) > 0.08 then
                 State.LastTriggerShot = os.clock()
                 pcall(function() tool:Activate() end)
             end
@@ -1144,9 +1852,12 @@ addConn(RunService.RenderStepped, function(dt)
         end
     end
 
-    -- Player ESP + Chams
+    -- Player ESP + Skeleton + Offscreen Arrows
     local vp = Camera.ViewportSize
+    local vpCenter = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
     local camPos = Camera.CFrame.Position
+    local arrowIdx = 0
+
     for plr, entry in pairs(State.PlayerEsp) do
         local char = plr.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -1187,20 +1898,85 @@ addConn(RunService.RenderStepped, function(dt)
                 if (topVis or botVis) and topSP.Z > 0 and botSP.Z > 0 then
                     local boxH = math.max(12, math.abs(botSP.Y - topSP.Y))
                     local boxW = math.max(8, boxH * 0.56)
-                    local centerX = topSP.X
+                    local cx = topSP.X
                     local topY = math.min(topSP.Y, botSP.Y)
+                    local leftX = cx - boxW * 0.5
+                    local rightX = cx + boxW * 0.5
+                    local botY = topY + boxH
 
                     if Config.EspBoxes then
-                        entry.Box.Position = UDim2.fromOffset(centerX - boxW * 0.5, topY)
-                        entry.Box.Size = UDim2.fromOffset(boxW, boxH)
-                        entry.Box.Visible = true
+                        if Config.EspBoxStyle == "Full" then
+                            entry.FullBox.Position = UDim2.fromOffset(leftX, topY)
+                            entry.FullBox.Size = UDim2.fromOffset(boxW, boxH)
+                            entry.FullBox.Visible = true
+                            for i = 1, 8 do entry.Corners[i].Visible = false end
+                        else
+                            entry.FullBox.Visible = false
+                            local cl = math.max(4, math.min(boxW * 0.28, boxH * 0.22))
+                            local t = 1.4
+                            local c = entry.Corners
+                            -- Top-Left
+                            c[1].Position = UDim2.fromOffset(leftX, topY);       c[1].Size = UDim2.fromOffset(cl, t); c[1].Visible = true
+                            c[2].Position = UDim2.fromOffset(leftX, topY);       c[2].Size = UDim2.fromOffset(t, cl); c[2].Visible = true
+                            -- Top-Right
+                            c[3].Position = UDim2.fromOffset(rightX - cl, topY); c[3].Size = UDim2.fromOffset(cl, t); c[3].Visible = true
+                            c[4].Position = UDim2.fromOffset(rightX - t, topY);  c[4].Size = UDim2.fromOffset(t, cl); c[4].Visible = true
+                            -- Bottom-Left
+                            c[5].Position = UDim2.fromOffset(leftX, botY - t);   c[5].Size = UDim2.fromOffset(cl, t); c[5].Visible = true
+                            c[6].Position = UDim2.fromOffset(leftX, botY - cl);  c[6].Size = UDim2.fromOffset(t, cl); c[6].Visible = true
+                            -- Bottom-Right
+                            c[7].Position = UDim2.fromOffset(rightX - cl, botY - t); c[7].Size = UDim2.fromOffset(cl, t); c[7].Visible = true
+                            c[8].Position = UDim2.fromOffset(rightX - t, botY - cl); c[8].Size = UDim2.fromOffset(t, cl); c[8].Visible = true
+                        end
                     else
-                        entry.Box.Visible = false
+                        entry.FullBox.Visible = false
+                        for i = 1, 8 do entry.Corners[i].Visible = false end
                     end
 
+                    -- Skeleton ESP
+                    if Config.EspSkeleton then
+                        local boneList = (hum.RigType == Enum.HumanoidRigType.R6) and R6_BONES or R15_BONES
+                        for i = 1, 10 do
+                            local pair = boneList[i]
+                            if pair then
+                                local pA = char:FindFirstChild(pair[1])
+                                local pB = char:FindFirstChild(pair[2])
+                                if pA and pB and pA:IsA("BasePart") and pB:IsA("BasePart") then
+                                    local sA, visA = Camera:WorldToViewportPoint(pA.Position)
+                                    local sB, visB = Camera:WorldToViewportPoint(pB.Position)
+                                    if (visA or visB) and sA.Z > 0 and sB.Z > 0 then
+                                        setLine2D(entry.Skel[i], Vector2.new(sA.X, sA.Y), Vector2.new(sB.X, sB.Y))
+                                    else
+                                        entry.Skel[i].Visible = false
+                                    end
+                                else
+                                    entry.Skel[i].Visible = false
+                                end
+                            else
+                                entry.Skel[i].Visible = false
+                            end
+                        end
+                    else
+                        for i = 1, 10 do entry.Skel[i].Visible = false end
+                    end
+
+                    -- Head Dot
+                    if Config.EspHeadDot and head then
+                        local hsp, hvis = Camera:WorldToViewportPoint(head.Position)
+                        if hvis and hsp.Z > 0 then
+                            entry.HeadDot.Position = UDim2.fromOffset(hsp.X, hsp.Y)
+                            entry.HeadDot.Visible = true
+                        else
+                            entry.HeadDot.Visible = false
+                        end
+                    else
+                        entry.HeadDot.Visible = false
+                    end
+
+                    -- Health Bar
                     if Config.EspHealth then
                         local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                        entry.HpBg.Position = UDim2.fromOffset(centerX - boxW * 0.5 - 5, topY)
+                        entry.HpBg.Position = UDim2.fromOffset(leftX - 5, topY)
                         entry.HpBg.Size = UDim2.fromOffset(3, boxH)
                         entry.HpFill.Size = UDim2.fromScale(1, pct)
                         entry.HpBg.Visible = true
@@ -1208,6 +1984,7 @@ addConn(RunService.RenderStepped, function(dt)
                         entry.HpBg.Visible = false
                     end
 
+                    -- Name & Weapon
                     if Config.EspNames or Config.EspWeapon then
                         local parts = {}
                         if Config.EspNames then
@@ -1221,7 +1998,7 @@ addConn(RunService.RenderStepped, function(dt)
                             end
                         end
                         entry.NameLbl.Text = table.concat(parts, " ")
-                        entry.NameLbl.Position = UDim2.fromOffset(centerX, topY - 2)
+                        entry.NameLbl.Position = UDim2.fromOffset(cx, topY - 2)
                         entry.NameLbl.Visible = true
                     else
                         entry.NameLbl.Visible = false
@@ -1229,26 +2006,30 @@ addConn(RunService.RenderStepped, function(dt)
 
                     if Config.EspDistance then
                         entry.InfoLbl.Text = string.format("%dm | %d HP", math.floor(dist), math.floor(hum.Health))
-                        entry.InfoLbl.Position = UDim2.fromOffset(centerX, topY + boxH + 2)
+                        entry.InfoLbl.Position = UDim2.fromOffset(cx, botY + 2)
                         entry.InfoLbl.Visible = true
                     else
                         entry.InfoLbl.Visible = false
                     end
 
                     if Config.EspTracers then
-                        local p1 = Vector2.new(vp.X * 0.5, vp.Y)
-                        local p2 = Vector2.new(centerX, topY + boxH)
-                        local delta = p2 - p1
-                        local len = delta.Magnitude
-                        entry.Tracer.Position = UDim2.fromOffset((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5)
-                        entry.Tracer.Size = UDim2.fromOffset(len, 1)
-                        entry.Tracer.Rotation = math.deg(math.atan2(delta.Y, delta.X))
-                        entry.Tracer.Visible = true
+                        setLine2D(entry.Tracer, Vector2.new(vp.X * 0.5, vp.Y), Vector2.new(cx, botY))
                     else
                         entry.Tracer.Visible = false
                     end
                 else
                     hidePlayerEspEntry(entry)
+                    -- Offscreen Arrow when enemy is behind/offscreen
+                    if Config.OffscreenArrows and arrowIdx < #State.ArrowPool then
+                        local objSpace = Camera.CFrame:PointToObjectSpace(hrp.Position)
+                        local ang = math.atan2(objSpace.X, -objSpace.Z)
+                        local radius = math.min(Config.AimFOV + 18, math.min(vp.X, vp.Y) * 0.42)
+                        arrowIdx = arrowIdx + 1
+                        local arr = State.ArrowPool[arrowIdx]
+                        arr.Position = UDim2.fromOffset(vpCenter.X + math.sin(ang) * radius, vpCenter.Y - math.cos(ang) * radius)
+                        arr.Rotation = math.deg(ang)
+                        arr.Visible = true
+                    end
                 end
             else
                 hidePlayerEspEntry(entry)
@@ -1259,8 +2040,11 @@ addConn(RunService.RenderStepped, function(dt)
             removeChams(plr)
         end
     end
+    for i = arrowIdx + 1, #State.ArrowPool do
+        State.ArrowPool[i].Visible = false
+    end
 
-    -- World ESP (Pooled)
+    -- World ESP
     local anyWorld = Config.WorldLootBoxes or Config.WorldDroppedItems or Config.WorldContainers
         or Config.WorldOres or Config.WorldSentinels or Config.WorldHelicopters
     local poolIdx = 0
@@ -1307,13 +2091,10 @@ addConn(RunService.Heartbeat, function(dt)
     if State.Unloaded then
         return
     end
-    -- Apply weapon mods to currently held tool
     local tool = getEquippedTool()
     if tool then
         applyWeaponModsToTool(tool)
     end
-
-    -- Hitbox expander
     updateHitboxes()
 
     local char = LocalPlayer.Character
@@ -1324,17 +2105,28 @@ addConn(RunService.Heartbeat, function(dt)
         return
     end
 
-    -- Speed Hack
+    -- Speed Hack (Anti-rubberband modes)
     if Config.SpeedEnabled then
         if Config.SpeedMode == "WalkSpeed" then
             hum.WalkSpeed = Config.SpeedValue
+        elseif Config.SpeedMode == "Velocity" then
+            if hum.MoveDirection.Magnitude > 0.05 then
+                local curV = hrp.AssemblyLinearVelocity
+                local dir = hum.MoveDirection.Unit
+                hrp.AssemblyLinearVelocity = Vector3.new(dir.X * Config.SpeedValue, curV.Y, dir.Z * Config.SpeedValue)
+            end
         elseif Config.SpeedMode == "CFrame" and hum.MoveDirection.Magnitude > 0.05 then
             local extra = math.max(0, Config.SpeedValue - hum.WalkSpeed)
             hrp.CFrame = hrp.CFrame + (hum.MoveDirection.Unit * extra * dt)
         end
     end
 
-    -- Mobile-Friendly Fly (steers with thumbstick MoveDirection relative to Camera)
+    -- Auto Bhop
+    if Config.Bhop and hum.MoveDirection.Magnitude > 0.1 and hum.FloorMaterial ~= Enum.Material.Air then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+
+    -- Mobile Fly
     if Config.FlyEnabled then
         if not FlyBodyVel or FlyBodyVel.Parent ~= hrp then
             cleanupFly()
@@ -1355,17 +2147,12 @@ addConn(RunService.Heartbeat, function(dt)
             FlyBodyGyro.CFrame = Camera.CFrame
             local moveDir = hum.MoveDirection
             if moveDir.Magnitude > 0.05 then
-                -- Project MoveDirection onto camera horizontal plane to get forward/strafe weights
                 local flatLook = Vector3.new(Camera.CFrame.LookVector.X, 0, Camera.CFrame.LookVector.Z)
                 local flatRight = Vector3.new(Camera.CFrame.RightVector.X, 0, Camera.CFrame.RightVector.Z)
                 local fwdDot = flatLook.Magnitude > 0.01 and moveDir:Dot(flatLook.Unit) or 0
                 local rightDot = flatRight.Magnitude > 0.01 and moveDir:Dot(flatRight.Unit) or 0
                 local flyVec = (Camera.CFrame.LookVector * fwdDot) + (Camera.CFrame.RightVector * rightDot)
-                if flyVec.Magnitude > 0.01 then
-                    FlyBodyVel.Velocity = flyVec.Unit * Config.FlySpeed
-                else
-                    FlyBodyVel.Velocity = Vector3.zero
-                end
+                FlyBodyVel.Velocity = (flyVec.Magnitude > 0.01) and (flyVec.Unit * Config.FlySpeed) or Vector3.zero
             else
                 FlyBodyVel.Velocity = Vector3.zero
             end
@@ -1374,7 +2161,7 @@ addConn(RunService.Heartbeat, function(dt)
         cleanupFly()
     end
 
-    -- Anti-Aim Spin (HvH)
+    -- Anti-Aim Spin
     if Config.AntiAimSpin and not Config.FlyEnabled then
         hum.AutoRotate = false
         State.SpinAngle = (State.SpinAngle + Config.AntiAimSpeed * dt * 10) % 360
@@ -1383,7 +2170,7 @@ addConn(RunService.Heartbeat, function(dt)
         hum.AutoRotate = true
     end
 
-    -- Soft Fall Velocity Clamp
+    -- Fall Clamp
     if Config.FallClamp then
         local v = hrp.AssemblyLinearVelocity
         if v.Y < -55 then
@@ -1393,18 +2180,18 @@ addConn(RunService.Heartbeat, function(dt)
 end)
 
 -- ============================================================================
--- MONOCHROME MOBILE UI (OCEL-HUB)
+-- MONOCHROME NOIR MOBILE UI (OCEL-HUB v2.0)
 -- ============================================================================
 local MONO = {
-    Bg = Color3.fromRGB(10, 10, 12),
-    Panel = Color3.fromRGB(16, 16, 20),
-    Card = Color3.fromRGB(24, 24, 29),
-    CardHover = Color3.fromRGB(34, 34, 40),
-    Border = Color3.fromRGB(54, 54, 62),
+    Bg = Color3.fromRGB(9, 9, 11),
+    Panel = Color3.fromRGB(15, 15, 19),
+    Card = Color3.fromRGB(22, 22, 27),
+    CardHover = Color3.fromRGB(32, 32, 39),
+    Border = Color3.fromRGB(48, 48, 56),
     White = Color3.fromRGB(255, 255, 255),
     Text = Color3.fromRGB(242, 242, 246),
-    Muted = Color3.fromRGB(145, 145, 155),
-    DarkText = Color3.fromRGB(10, 10, 12),
+    Muted = Color3.fromRGB(138, 138, 148),
+    DarkText = Color3.fromRGB(9, 9, 11),
 }
 
 local MenuGui = Instance.new("ScreenGui")
@@ -1492,15 +2279,14 @@ end
 -- Main Window
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainWindow"
-MainFrame.Size = UDim2.fromOffset(470, 315)
-MainFrame.Position = UDim2.new(0.5, -235, 0.5, -157)
+MainFrame.Size = UDim2.fromOffset(485, 325)
+MainFrame.Position = UDim2.new(0.5, -242, 0.5, -162)
 MainFrame.BackgroundColor3 = MONO.Bg
 MainFrame.BorderSizePixel = 0
 MainFrame.Parent = MenuGui
 makeCorner(MainFrame, 8)
-makeStroke(MainFrame, MONO.Border, 1.2)
+makeStroke(MainFrame, MONO.Border, 1.3)
 
--- Top Header
 local Header = Instance.new("Frame")
 Header.Size = UDim2.new(1, 0, 0, 36)
 Header.BackgroundColor3 = MONO.Panel
@@ -1515,27 +2301,34 @@ HeaderFix.BackgroundColor3 = MONO.Panel
 HeaderFix.BorderSizePixel = 0
 HeaderFix.Parent = Header
 
+local HeaderLine = Instance.new("Frame")
+HeaderLine.Size = UDim2.new(1, 0, 0, 1)
+HeaderLine.Position = UDim2.new(0, 0, 1, 0)
+HeaderLine.BackgroundColor3 = MONO.Border
+HeaderLine.BorderSizePixel = 0
+HeaderLine.Parent = Header
+
 local TitleLbl = Instance.new("TextLabel")
 TitleLbl.BackgroundTransparency = 1
 TitleLbl.Position = UDim2.fromOffset(12, 0)
-TitleLbl.Size = UDim2.new(0.6, 0, 1, 0)
+TitleLbl.Size = UDim2.new(0.5, 0, 1, 0)
 TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 14
 TitleLbl.TextColor3 = MONO.White
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "OCEL-HUB | MONOCHROME"
+TitleLbl.Text = "OCEL-HUB v2.0"
 TitleLbl.Parent = Header
 
-local SubTag = Instance.new("TextLabel")
-SubTag.BackgroundTransparency = 1
-SubTag.Position = UDim2.new(0.55, 0, 0, 0)
-SubTag.Size = UDim2.new(0.32, 0, 1, 0)
-SubTag.Font = Enum.Font.Code
-SubTag.TextSize = 11
-SubTag.TextColor3 = MONO.Muted
-SubTag.TextXAlignment = Enum.TextXAlignment.Right
-SubTag.Text = hasHookMetamethod and "DELTA HOOK OK" or "NO HOOK API"
-SubTag.Parent = Header
+StatusBadgeLbl = Instance.new("TextLabel")
+StatusBadgeLbl.BackgroundTransparency = 1
+StatusBadgeLbl.Position = UDim2.new(0.45, 0, 0, 0)
+StatusBadgeLbl.Size = UDim2.new(0.45, 0, 1, 0)
+StatusBadgeLbl.Font = Enum.Font.Code
+StatusBadgeLbl.TextSize = 11
+StatusBadgeLbl.TextColor3 = MONO.Muted
+StatusBadgeLbl.TextXAlignment = Enum.TextXAlignment.Right
+StatusBadgeLbl.Text = State.HookModeLabel .. " | SHOTS:0"
+StatusBadgeLbl.Parent = Header
 
 local HideBtn = Instance.new("TextButton")
 HideBtn.Size = UDim2.fromOffset(26, 24)
@@ -1551,10 +2344,10 @@ makeStroke(HideBtn, MONO.Border, 1)
 
 makeDraggable(Header, MainFrame, nil)
 
--- Floating OCEL Pill (toggle menu)
+-- Floating OCEL Pill
 local TogglePill = Instance.new("TextButton")
 TogglePill.Name = "OcelTogglePill"
-TogglePill.Size = UDim2.fromOffset(66, 30)
+TogglePill.Size = UDim2.fromOffset(68, 30)
 TogglePill.Position = UDim2.fromOffset(14, 54)
 TogglePill.BackgroundColor3 = MONO.Bg
 TogglePill.Font = Enum.Font.GothamBold
@@ -1578,13 +2371,13 @@ addConn(HideBtn.MouseButton1Click, function()
     setMenuOpen(false)
 end)
 
--- Mobile Quick-Action Strip
+-- Draggable Mobile Quick-Bar
 local QuickBar = Instance.new("Frame")
 QuickBar.Name = "QuickBar"
-QuickBar.Size = UDim2.fromOffset(252, 28)
-QuickBar.Position = UDim2.new(0.5, -126, 0, 12)
+QuickBar.Size = UDim2.fromOffset(304, 28)
+QuickBar.Position = UDim2.new(0.5, -152, 0, 10)
 QuickBar.BackgroundColor3 = MONO.Bg
-QuickBar.BackgroundTransparency = 0.15
+QuickBar.BackgroundTransparency = 0.14
 QuickBar.Parent = MenuGui
 makeCorner(QuickBar, 14)
 makeStroke(QuickBar, MONO.Border, 1)
@@ -1607,10 +2400,16 @@ QuickDrag.Active = true
 QuickDrag.Parent = QuickBar
 makeDraggable(QuickDrag, QuickBar, nil)
 
-local QuickRefreshers = {}
-local function makeQuickBtn(label, configKey)
+local UiSyncCallbacks = {}
+local function syncAllUiControls()
+    for _, fn in ipairs(UiSyncCallbacks) do
+        fn()
+    end
+end
+
+local function makeQuickBtn(label, configKey, onChanged)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.fromOffset(52, 22)
+    btn.Size = UDim2.fromOffset(50, 22)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 10
     btn.Text = label
@@ -1626,22 +2425,24 @@ local function makeQuickBtn(label, configKey)
         st.Color = on and MONO.White or MONO.Border
     end
     sync()
-    table.insert(QuickRefreshers, sync)
+    table.insert(UiSyncCallbacks, sync)
 
     addConn(btn.MouseButton1Click, function()
         Config[configKey] = not Config[configKey]
-        for _, fn in ipairs(QuickRefreshers) do fn() end
+        syncAllUiControls()
+        if onChanged then onChanged(Config[configKey]) end
     end)
 end
 makeQuickBtn("SILENT", "SilentAim")
 makeQuickBtn("AIM", "CameraAimbot")
+makeQuickBtn("3RD", "ThirdPerson", applyThirdPersonState)
 makeQuickBtn("SPEED", "SpeedEnabled")
-makeQuickBtn("FLY", "FlyEnabled")
+makeQuickBtn("FLY", "FlyEnabled", function(on) if not on then cleanupFly() end end)
 
--- Left Sidebar Tabs
+-- Left Sidebar
 local Sidebar = Instance.new("Frame")
-Sidebar.Position = UDim2.fromOffset(8, 44)
-Sidebar.Size = UDim2.new(0, 102, 1, -52)
+Sidebar.Position = UDim2.fromOffset(8, 45)
+Sidebar.Size = UDim2.new(0, 104, 1, -53)
 Sidebar.BackgroundColor3 = MONO.Panel
 Sidebar.BorderSizePixel = 0
 Sidebar.Parent = MainFrame
@@ -1659,10 +2460,9 @@ SidePad.PaddingLeft = UDim.new(0, 6)
 SidePad.PaddingRight = UDim.new(0, 6)
 SidePad.Parent = Sidebar
 
--- Right Content Area
 local ContentHost = Instance.new("Frame")
-ContentHost.Position = UDim2.fromOffset(118, 44)
-ContentHost.Size = UDim2.new(1, -126, 1, -52)
+ContentHost.Position = UDim2.fromOffset(120, 45)
+ContentHost.Size = UDim2.new(1, -128, 1, -53)
 ContentHost.BackgroundColor3 = MONO.Panel
 ContentHost.BorderSizePixel = 0
 ContentHost.Parent = MainFrame
@@ -1726,12 +2526,11 @@ local function createTab(name)
     addConn(btn.MouseButton1Click, function()
         selectTab(name)
     end)
-
     return page
 end
 
 -- ============================================================================
--- UI WIDGET BUILDERS
+-- WIDGET BUILDERS
 -- ============================================================================
 local function addSection(page, title)
     local lbl = Instance.new("TextLabel")
@@ -1789,11 +2588,11 @@ local function addToggle(page, label, configKey, onChanged)
         rowStroke.Color = on and MONO.White or MONO.Border
     end
     sync()
-    table.insert(QuickRefreshers, sync)
+    table.insert(UiSyncCallbacks, sync)
 
     addConn(row.MouseButton1Click, function()
         Config[configKey] = not Config[configKey]
-        for _, fn in ipairs(QuickRefreshers) do fn() end
+        syncAllUiControls()
         if onChanged then
             onChanged(Config[configKey])
         end
@@ -1844,26 +2643,24 @@ local function addSlider(page, label, configKey, minVal, maxVal, step)
     fill.Parent = bar
     makeCorner(fill, 4)
 
-    local function setFromValue(v)
-        local rounded = math.floor((v / step) + 0.5) * step
+    local function syncFromConfig()
+        local rounded = math.floor((Config[configKey] / step) + 0.5) * step
         rounded = math.clamp(rounded, minVal, maxVal)
         Config[configKey] = rounded
         local pct = (rounded - minVal) / math.max(maxVal - minVal, 0.0001)
         fill.Size = UDim2.fromScale(pct, 1)
-        if step < 1 then
-            valLbl.Text = string.format("%.2f", rounded)
-        else
-            valLbl.Text = tostring(rounded)
-        end
+        valLbl.Text = (step < 1) and string.format("%.2f", rounded) or tostring(rounded)
     end
-    setFromValue(Config[configKey])
+    syncFromConfig()
+    table.insert(UiSyncCallbacks, syncFromConfig)
 
     local activeInput = nil
     local function updateFromInput(posX)
         local absPos = bar.AbsolutePosition.X
         local absSize = math.max(bar.AbsoluteSize.X, 1)
         local alpha = math.clamp((posX - absPos) / absSize, 0, 1)
-        setFromValue(minVal + (maxVal - minVal) * alpha)
+        Config[configKey] = minVal + (maxVal - minVal) * alpha
+        syncFromConfig()
     end
 
     addConn(bar.InputBegan, function(input)
@@ -1918,21 +2715,22 @@ local function addSelector(page, label, configKey, options)
     val.TextSize = 11
     val.TextColor3 = MONO.White
     val.TextXAlignment = Enum.TextXAlignment.Right
-    val.Text = "< " .. tostring(Config[configKey]) .. " >"
     val.Parent = row
+
+    local function sync()
+        val.Text = "< " .. tostring(Config[configKey]) .. " >"
+    end
+    sync()
+    table.insert(UiSyncCallbacks, sync)
 
     addConn(row.MouseButton1Click, function()
         local cur = Config[configKey]
         local idx = 1
         for i, opt in ipairs(options) do
-            if opt == cur then
-                idx = i
-                break
-            end
+            if opt == cur then idx = i break end
         end
-        local nextOpt = options[(idx % #options) + 1]
-        Config[configKey] = nextOpt
-        val.Text = "< " .. tostring(nextOpt) .. " >"
+        Config[configKey] = options[(idx % #options) + 1]
+        syncAllUiControls()
     end)
 end
 
@@ -1947,7 +2745,6 @@ local function addActionButton(page, label, callback)
     btn.Parent = page
     makeCorner(btn, 5)
     makeStroke(btn, MONO.White, 1)
-
     addConn(btn.MouseButton1Click, callback)
 end
 
@@ -1962,34 +2759,73 @@ local tabMove = createTab("MOVE")
 local tabMisc = createTab("MISC")
 
 -- COMBAT
+addSection(tabCombat, "Quick Presets")
+addActionButton(tabCombat, "PRESET: RAGE HvH (Max Kill)", function()
+    Config.SilentAim = true
+    Config.SilentNoSpread = true
+    Config.HitboxMagnet = true
+    Config.NoRecoil = true
+    Config.NoSpread = true
+    Config.InstantADS = true
+    Config.ForceAuto = true
+    Config.AimFOV = 260
+    Config.WallCheck = true
+    Config.BulletPrediction = true
+    Config.BulletDropComp = true
+    Config.BulletTracers = true
+    Config.HitLogs = true
+    Config.TargetHUD = true
+    syncAllCachedWeapons()
+    syncAllUiControls()
+    pushHitLog("[OCEL] PRESET -> RAGE HvH APPLIED", true)
+end)
+addActionButton(tabCombat, "PRESET: LEGIT (Smooth Aim)", function()
+    Config.SilentAim = false
+    Config.SilentNoSpread = false
+    Config.CameraAimbot = true
+    Config.AimSmooth = 7
+    Config.AimFOV = 110
+    Config.NoRecoil = true
+    Config.NoSpread = false
+    Config.HitboxExpander = false
+    restoreAllHitboxes()
+    syncAllCachedWeapons()
+    syncAllUiControls()
+    pushHitLog("[OCEL] PRESET -> LEGIT APPLIED", false)
+end)
+
 addSection(tabCombat, "Aim & Rage")
-addToggle(tabCombat, "Silent Aim (GunFire Hook)", "SilentAim")
-addToggle(tabCombat, "Camera Aimbot (Touch/ADS)", "CameraAimbot")
+addToggle(tabCombat, "Silent Aim (CSC + Hook)", "SilentAim")
+addToggle(tabCombat, "Server No-Spread Invert", "SilentNoSpread")
+addToggle(tabCombat, "Camera Aimbot (Smooth)", "CameraAimbot")
 addToggle(tabCombat, "Melee Aura (Hammer Hook)", "MeleeAura")
 addToggle(tabCombat, "Auto-Swing Melee", "AutoSwingMelee")
 addToggle(tabCombat, "Triggerbot", "Triggerbot")
-addSection(tabCombat, "Hitbox Expander")
+
+addSection(tabCombat, "Hitbox Expander + Server Magnet")
 addToggle(tabCombat, "Expand Enemy Hitbox", "HitboxExpander", function(on)
     if not on then restoreAllHitboxes() end
 end)
+addToggle(tabCombat, "Magnet Server Reg (On Hitbox)", "HitboxMagnet")
 addSelector(tabCombat, "Hitbox Part", "HitboxPart", { "Head", "HumanoidRootPart" })
 addSlider(tabCombat, "Hitbox Size", "HitboxSize", 2, 18, 1)
 addSlider(tabCombat, "Hitbox Transparency", "HitboxTransparency", 0, 1, 0.05)
+
 addSection(tabCombat, "Targeting & Ballistics")
 addSelector(tabCombat, "Target Type", "TargetMode", { "Players", "Sentinels", "Both" })
 addSelector(tabCombat, "Aim Bone", "AimPart", { "Head", "HumanoidRootPart", "Closest" })
 addSlider(tabCombat, "FOV Radius (px)", "AimFOV", 30, 500, 5)
 addToggle(tabCombat, "Show FOV Circle", "ShowFOV")
 addSlider(tabCombat, "Camera Smooth", "AimSmooth", 1, 20, 1)
-addToggle(tabCombat, "Wall Check (IgnoreBullets)", "WallCheck")
+addToggle(tabCombat, "Wall Check", "WallCheck")
 addToggle(tabCombat, "Team / Clan Check", "TeamCheck")
 addToggle(tabCombat, "Ignore Admin Invisible", "IgnoreAdminInvis")
 addToggle(tabCombat, "Velocity Prediction", "BulletPrediction")
-addToggle(tabCombat, "Bullet Drop Compensation", "BulletDropComp")
+addToggle(tabCombat, "Bullet Drop Comp", "BulletDropComp")
 addSlider(tabCombat, "Melee Aura Range", "MeleeRange", 6, 30, 1)
 
 -- WEAPON
-addSection(tabWeapon, "Settings Module Mods")
+addSection(tabWeapon, "Weapon Overrides")
 addToggle(tabWeapon, "No Recoil", "NoRecoil", syncAllCachedWeapons)
 addToggle(tabWeapon, "No Spread (Client)", "NoSpread", syncAllCachedWeapons)
 addToggle(tabWeapon, "Instant ADS", "InstantADS", syncAllCachedWeapons)
@@ -1999,21 +2835,35 @@ addSlider(tabWeapon, "FireRate Multiplier", "FireRateMult", 1, 2.5, 0.05)
 addToggle(tabWeapon, "Fast Reload (Client)", "FastReload", syncAllCachedWeapons)
 addToggle(tabWeapon, "Disable Local Bullet Drop", "NoBulletDropLocal", syncAllCachedWeapons)
 
--- PLAYER ESP
-addSection(tabEsp, "Player Visuals")
+-- ESP & TRACERS
+addSection(tabEsp, "Player ESP")
 addToggle(tabEsp, "Enable Player ESP", "EspEnabled")
-addToggle(tabEsp, "2D Box", "EspBoxes")
+addToggle(tabEsp, "Boxes", "EspBoxes")
+addSelector(tabEsp, "Box Style", "EspBoxStyle", { "Corner", "Full" })
+addToggle(tabEsp, "Skeleton ESP", "EspSkeleton")
+addToggle(tabEsp, "Head Dot", "EspHeadDot")
 addToggle(tabEsp, "Health Bar", "EspHealth")
 addToggle(tabEsp, "Name & Admin Tag", "EspNames")
 addToggle(tabEsp, "Equipped Weapon", "EspWeapon")
-addToggle(tabEsp, "Distance & HP Text", "EspDistance")
-addToggle(tabEsp, "Tracers", "EspTracers")
+addToggle(tabEsp, "Distance & HP", "EspDistance")
+addToggle(tabEsp, "Snapline Tracers", "EspTracers")
 addToggle(tabEsp, "Chams (Highlight)", "EspChams")
+addToggle(tabEsp, "Offscreen FOV Arrows", "OffscreenArrows")
 addToggle(tabEsp, "Hide Teammates / Clan", "EspTeamCheck")
-addSlider(tabEsp, "Max Distance", "EspMaxDist", 100, 2500, 50)
+addSlider(tabEsp, "ESP Max Distance", "EspMaxDist", 100, 2500, 50)
 
--- WORLD ESP
-addSection(tabWorld, "Loot & Entities")
+addSection(tabEsp, "3D Bullet Tracers & Combat HUD")
+addToggle(tabEsp, "My 3D Bullet Tracers", "BulletTracers")
+addToggle(tabEsp, "Enemy 3D Bullet Tracers", "EnemyTracers")
+addToggle(tabEsp, "3D Hit Impact Markers", "ImpactMarkers")
+addSlider(tabEsp, "Tracer Lifetime (s)", "TracerLifetime", 0.2, 2.5, 0.1)
+addSlider(tabEsp, "Tracer Width", "TracerWidth", 0.05, 0.4, 0.02)
+addToggle(tabEsp, "Hit Logs (Headshot/Kill)", "HitLogs")
+addToggle(tabEsp, "Target HUD", "TargetHUD")
+addToggle(tabEsp, "Custom Crosshair", "CustomCrosshair")
+
+-- WORLD
+addSection(tabWorld, "Loot & World ESP")
 addToggle(tabWorld, "Monument Loot Boxes", "WorldLootBoxes")
 addToggle(tabWorld, "Dropped Items (Pickups)", "WorldDroppedItems")
 addToggle(tabWorld, "Containers & Loot Bags", "WorldContainers")
@@ -2023,15 +2873,17 @@ addToggle(tabWorld, "Helicopters", "WorldHelicopters")
 addSlider(tabWorld, "World ESP Range", "WorldMaxDist", 100, 1500, 25)
 
 -- MOVEMENT
-addSection(tabMove, "Speed & Mobility")
+addSection(tabMove, "Anti-Rubberband Movement")
 addToggle(tabMove, "Speed Hack", "SpeedEnabled")
-addSelector(tabMove, "Speed Mode", "SpeedMode", { "CFrame", "WalkSpeed" })
-addSlider(tabMove, "Speed Value", "SpeedValue", 16, 85, 1)
+addSelector(tabMove, "Speed Mode", "SpeedMode", { "WalkSpeed", "Velocity", "CFrame" })
+addSlider(tabMove, "Speed (24.5 = Safe)", "SpeedValue", 16, 48, 0.5)
+addToggle(tabMove, "Auto Bhop", "Bhop")
 addToggle(tabMove, "Infinite Jump", "InfJump")
+addToggle(tabMove, "Low Gravity (Moon Jump)", "LowGravity", applyLowGravity)
 addToggle(tabMove, "Mobile Fly (Thumbstick)", "FlyEnabled", function(on)
     if not on then cleanupFly() end
 end)
-addSlider(tabMove, "Fly Speed", "FlySpeed", 20, 180, 5)
+addSlider(tabMove, "Fly Speed", "FlySpeed", 18, 80, 2)
 addToggle(tabMove, "Noclip", "Noclip", function(on)
     if not on then restoreNoclip() end
 end)
@@ -2040,18 +2892,23 @@ addToggle(tabMove, "Anti-Aim Spin", "AntiAimSpin")
 addSlider(tabMove, "Spin Speed", "AntiAimSpeed", 10, 100, 5)
 addToggle(tabMove, "Fall Velocity Clamp", "FallClamp")
 
--- MISC
-addSection(tabMisc, "Camera & Environment")
+-- MISC (3RD PERSON + CAMERA + SESSION)
+addSection(tabMisc, "Third Person & Camera")
+addToggle(tabMisc, "Third Person (3rd View)", "ThirdPerson", applyThirdPersonState)
+addSlider(tabMisc, "3rd Person Distance", "ThirdPersonDist", 4, 22, 1)
+addSlider(tabMisc, "Shoulder Offset X", "ThirdPersonOffsetX", -4, 4, 0.5)
+addSlider(tabMisc, "Shoulder Offset Y", "ThirdPersonOffsetY", -2, 3, 0.25)
 addToggle(tabMisc, "Custom Camera FOV", "CustomFOVEnabled", function(on)
     if not on and Camera then Camera.FieldOfView = 70 end
 end)
 addSlider(tabMisc, "FOV Angle", "CustomFOV", 70, 120, 1)
+
+addSection(tabMisc, "Environment & Utility")
 addToggle(tabMisc, "Fullbright", "Fullbright", applyFullbright)
 addToggle(tabMisc, "Show Mobile Quick-Bar", "QuickBarEnabled", function(on)
     QuickBar.Visible = on
 end)
 addToggle(tabMisc, "Anti-AFK", "AntiAFK")
-addSection(tabMisc, "Session Actions")
 addActionButton(tabMisc, "FPS Boost (Strip Heavy FX)", function()
     Lighting.GlobalShadows = false
     for _, d in ipairs(workspace:GetDescendants()) do
@@ -2079,6 +2936,11 @@ env.__OCEL_HUB_UNLOAD = function()
         return
     end
     State.Unloaded = true
+    pcall(function() RunService:UnbindFromRenderStep(RENDER_BIND_NAME) end)
+
+    if cscOk and type(CSC) == "table" and type(origGetDroneAimDirection) == "function" then
+        CSC.GetDroneAimDirection = origGetDroneAimDirection
+    end
 
     for _, conn in ipairs(State.Connections) do
         pcall(function() conn:Disconnect() end)
@@ -2090,11 +2952,14 @@ env.__OCEL_HUB_UNLOAD = function()
     pcall(restoreNoclip)
     pcall(cleanupFly)
     pcall(function() applyFullbright(false) end)
+    pcall(function() applyLowGravity(false) end)
+    pcall(function() applyThirdPersonState(false) end)
 
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
         hum.AutoRotate = true
+        hum.CameraOffset = Vector3.zero
     end
     if Config.CustomFOVEnabled and workspace.CurrentCamera then
         workspace.CurrentCamera.FieldOfView = 70
